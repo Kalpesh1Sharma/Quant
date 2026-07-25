@@ -391,12 +391,21 @@ def _json_value(value: Any) -> Any:
     return value
 
 
-def save_results(payload: dict[str, Any], evaluation_date: pd.Timestamp) -> Path:
-    """Write unrounded results to a date-stamped, valid JSON file."""
+def save_results(
+    payload: dict[str, Any],
+    evaluation_date: pd.Timestamp,
+    filename_prefix: str = "phase1_evaluation",
+) -> Path:
+    """Write unrounded results to a date-stamped, valid JSON file.
+
+    ``filename_prefix`` defaults to the existing Phase 1 convention and lets
+    later evaluation scripts reuse the exact serialization logic without
+    overwriting a Phase 1 artifact.
+    """
     results_directory = Path("results")
     results_directory.mkdir(parents=True, exist_ok=True)
     output_path = results_directory / (
-        f"phase1_evaluation_{evaluation_date.strftime('%Y-%m-%d')}.json"
+        f"{filename_prefix}_{evaluation_date.strftime('%Y-%m-%d')}.json"
     )
     with output_path.open("w", encoding="utf-8") as output_file:
         json.dump(_json_value(payload), output_file, indent=2, sort_keys=True)
