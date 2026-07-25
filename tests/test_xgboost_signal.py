@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from sklearn.preprocessing import LabelEncoder
+from sklearn.utils.class_weight import compute_sample_weight
 
-from src.features.engineering import build_features
+from src.features.engineering import build_features, build_labels
+from src.features.splitting import train_test_split_by_date
 from src.strategies.xgboost_signal import train_xgboost_signal
 
 
@@ -26,7 +29,7 @@ def _ohlcv(length: int = 180) -> pd.DataFrame:
     )
 
 
-def _train(data: pd.DataFrame):
+def _train(data: pd.DataFrame, class_weight_cap: float | None = 2.0):
     return train_xgboost_signal(
         data,
         split_date=data.index[120],
@@ -34,6 +37,7 @@ def _train(data: pd.DataFrame):
         threshold=0.002,
         embargo_periods=5,
         model_params={"n_estimators": 20, "max_depth": 2},
+        class_weight_cap=class_weight_cap,
     )
 
 
@@ -94,6 +98,8 @@ def test_returned_metrics_have_expected_keys_and_ranges() -> None:
         "train_row_count",
         "test_row_count",
         "test_per_class",
+        "training_class_weights",
+        "class_weight_cap",
         "feature_importances",
     }
     assert expected_keys.issubset(metrics)
@@ -103,4 +109,46 @@ def test_returned_metrics_have_expected_keys_and_ranges() -> None:
     assert metrics["test_row_count"] > 0
     assert set(metrics["feature_importances"]) == set(build_features(data).columns)
     assert set(metrics["test_per_class"]) == {"-1", "0", "1"}
+    assert all(weight > 0 for weight in metrics["training_class_weights"].values())
+    assert metrics["class_weight_cap"] == 2.0
     assert strategy.feature_columns == list(build_features(data).columns)
+
+
+def test_class_weight_cap_limits_ratio_between_classes() -> None:
+    """The intentionally imbalanced synthetic labels cannot exceed the cap."""
+    data = _ohlcv()
+    _, capped_metrics = _train(data, class_weight_cap=2.0)
+    _, uncapped_metrics = _train(data, class_weight_cap=None)
+
+    capped_weights = capped_metrics["training_class_weights"]
+    uncapped_weights = uncapped_metrics["training_class_weights"]
+    assert max(uncapped_weights.values()) / min(uncapped_weights.values()) > 2.0
+    assert max(capped_weights.values()) / min(capped_weights.values()) <= 2.0 + 1e-12
+
+
+def test_class_weight_cap_none_matches_original_balanced_behavior() -> None:
+    """The uncapped option retains the original sklearn-balanced weighting."""
+    data = _ohlcv()
+    features = build_features(data)
+    labels = build_labels(data, forward_periods=5, threshold=0.002)
+    _, train_labels, _, _ = train_test_split_by_date(
+        features,
+        labels,
+        data.index[120],
+        embargo_periods=5,
+        forward_periods=5,
+    )
+    label_encoder = LabelEncoder()
+    encoded_train_labels = label_encoder.fit_transform(train_labels.astype(int))
+    original_sample_weights = compute_sample_weight(
+        class_weight="balanced", y=encoded_train_labels
+    )
+    expected_class_weights = {
+        str(signal): float(original_sample_weights[encoded_train_labels == position][0])
+        for position, signal in enumerate(label_encoder.classes_.astype(int))
+    }
+
+    _, metrics = _train(data, class_weight_cap=None)
+
+    assert metrics["class_weight_cap"] is None
+    assert metrics["training_class_weights"] == expected_class_weights

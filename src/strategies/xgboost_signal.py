@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 from sklearn.preprocessing import LabelEncoder
+from sklearn.utils.class_weight import compute_sample_weight
 from xgboost import XGBClassifier
 
 from src.features.engineering import build_features, build_labels
@@ -113,6 +114,7 @@ def train_xgboost_signal(
     threshold: float = 0.0,
     embargo_periods: int = 5,
     model_params: dict[str, Any] | None = None,
+    class_weight_cap: float | None = 2.0,
 ) -> tuple[XGBoostSignalStrategy, dict[str, Any]]:
     """Train once on the embargoed train split and evaluate only on the test split.
 
@@ -121,6 +123,15 @@ def train_xgboost_signal(
     pre-split embargo rows before this function calls ``model.fit``.  The
     model is fitted on ``train_features`` and ``train_labels`` only: test rows
     are never passed to ``fit`` and are used solely for held-out reporting.
+    Balanced sample weights counter minority-class collapse (especially the
+    flat ``0`` signal); they affect only the training loss. By default,
+    ``class_weight_cap=2.0`` clips each balanced class weight at the minimum
+    class weight times the cap, dampening the most aggressive minority-class
+    upweighting. This trades some flat-class recall for better preservation of
+    the majority classes' predictive power. Set ``class_weight_cap=None`` to
+    use the original full ``balanced`` weights without capping. Held-out test
+    metrics remain deliberately unweighted so they reflect the real class
+    distribution seen in production.
     """
     features = build_features(data)
     labels = build_labels(
@@ -141,6 +152,35 @@ def train_xgboost_signal(
     if len(label_encoder.classes_) < 2:
         raise ValueError("XGBoost training requires at least two signal classes")
 
+    if class_weight_cap is not None and (
+        not np.isfinite(class_weight_cap) or class_weight_cap < 1.0
+    ):
+        raise ValueError("class_weight_cap must be finite and at least 1.0")
+
+    balanced_sample_weights = compute_sample_weight(
+        class_weight="balanced", y=encoded_train_labels
+    )
+    balanced_class_weights = {
+        position: float(balanced_sample_weights[encoded_train_labels == position][0])
+        for position in range(len(label_encoder.classes_))
+    }
+    if class_weight_cap is None:
+        training_sample_weights = balanced_sample_weights
+    else:
+        maximum_weight = min(balanced_class_weights.values()) * class_weight_cap
+        capped_class_weights = {
+            position: min(weight, maximum_weight)
+            for position, weight in balanced_class_weights.items()
+        }
+        training_sample_weights = np.asarray(
+            [capped_class_weights[int(label)] for label in encoded_train_labels],
+            dtype=float,
+        )
+    training_class_weights = {
+        str(signal): float(training_sample_weights[encoded_train_labels == position][0])
+        for position, signal in enumerate(label_encoder.classes_.astype(int))
+    }
+
     parameters: dict[str, Any] = {
         "n_estimators": 100,
         "max_depth": 3,
@@ -158,7 +198,11 @@ def train_xgboost_signal(
     parameters["random_state"] = 42
 
     model = XGBClassifier(**parameters)
-    model.fit(train_features, encoded_train_labels)
+    model.fit(
+        train_features,
+        encoded_train_labels,
+        sample_weight=training_sample_weights,
+    )
     model._quant_signal_classes = label_encoder.classes_.astype(int).tolist()
 
     strategy = XGBoostSignalStrategy(model, list(train_features.columns))
@@ -190,6 +234,8 @@ def train_xgboost_signal(
         "train_row_count": len(train_features),
         "test_row_count": len(test_features),
         "test_per_class": test_per_class,
+        "training_class_weights": training_class_weights,
+        "class_weight_cap": class_weight_cap,
         "feature_importances": {
             column: float(importance)
             for column, importance in zip(
