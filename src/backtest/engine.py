@@ -36,11 +36,20 @@ class Trade:
 
 @dataclass
 class BacktestResult:
-    """Outputs from one independent backtest simulation."""
+    """Outputs from one independent backtest simulation.
+
+    ``circuit_breaker_halted`` records whether the circuit breaker blocked
+    fresh entries during each bar's next-open execution. Halt and recovery
+    transitions are evaluated from that bar's marked close, so they affect
+    the following bar's entry decision. Existing-position exits are never
+    blocked by the circuit breaker.
+    """
 
     equity_curve: pd.Series
     trades: list[Trade]
     position_history: pd.Series
+    circuit_breaker_halted: pd.Series
+    circuit_breaker_events: list[dict[str, object]]
 
 
 _REQUIRED_COLUMNS = ("open", "high", "low", "close", "volume")
@@ -107,6 +116,8 @@ def run_backtest(
     atr_period: int = 14,
     stop_loss_atr_multiple: float | None = 2.0,
     take_profit_atr_multiple: float | None = None,
+    max_drawdown_halt: float | None = None,
+    max_drawdown_recovery: float | None = None,
 ) -> BacktestResult:
     """Simulate ``strategy`` one bar at a time using next-bar-open fills.
 
@@ -125,6 +136,16 @@ def run_backtest(
     both stop and target, the stop wins conservatively; stop gaps fill at the
     worse bar open, while target gaps fill at the configured target limit.
 
+    The optional drawdown circuit breaker blocks only fresh entries after
+    marked equity falls below ``peak_equity * (1 - max_drawdown_halt)``. It
+    resumes entries once marked equity recovers to at least
+    ``peak_equity * (1 - max_drawdown_recovery)``. The thresholds must be
+    supplied together, with recovery strictly less than the halt threshold.
+    Existing-position exits, including signal, stop-loss, and take-profit
+    exits, are never blocked. Signals seen while halted are discarded rather
+    than queued, so only the signal active once entries are allowed again can
+    open a position.
+
     Input OHLCV values must be complete and finite.  Invalid data is rejected
     explicitly because a missing price cannot produce an auditable fill.
     """
@@ -141,6 +162,21 @@ def run_backtest(
     ):
         if multiple is not None and (not isfinite(multiple) or multiple <= 0):
             raise ValueError(f"{parameter_name} must be finite and positive or None")
+    if (max_drawdown_halt is None) != (max_drawdown_recovery is None):
+        raise ValueError(
+            "max_drawdown_halt and max_drawdown_recovery must be provided "
+            "together or both be None"
+        )
+    if max_drawdown_halt is not None and max_drawdown_recovery is not None:
+        if not isfinite(max_drawdown_halt) or max_drawdown_halt <= 0:
+            raise ValueError("max_drawdown_halt must be finite and positive")
+        if not isfinite(max_drawdown_recovery) or max_drawdown_recovery < 0:
+            raise ValueError("max_drawdown_recovery must be finite and non-negative")
+        if max_drawdown_recovery >= max_drawdown_halt:
+            raise ValueError(
+                "max_drawdown_recovery must be strictly less than "
+                "max_drawdown_halt"
+            )
 
     signals = strategy.generate_signals(data)
     if not signals.index.equals(data.index):
@@ -151,6 +187,7 @@ def run_backtest(
     atr_values = atr(data["high"], data["low"], data["close"], period=atr_period)
     equity_values: list[float] = []
     position_values: list[float] = []
+    circuit_breaker_halted_values: list[bool] = []
     trades: list[Trade] = []
 
     cash = float(initial_capital)
@@ -164,8 +201,16 @@ def run_backtest(
     protective_exits_enabled = (
         stop_loss_atr_multiple is not None or take_profit_atr_multiple is not None
     )
+    circuit_breaker_enabled = max_drawdown_halt is not None
+    peak_equity = float(initial_capital)
+    circuit_breaker_is_halted = False
+    circuit_breaker_events: list[dict[str, object]] = []
+    active_circuit_breaker_event: dict[str, object] | None = None
 
     for row_position, (date, row) in enumerate(data.iterrows()):
+        entry_blocked_by_circuit_breaker = (
+            circuit_breaker_enabled and circuit_breaker_is_halted
+        )
         if row_position > 0:
             if protective_exits_enabled and position_direction != 0:
                 raw_protective_exit_price = _protective_exit_fill_price(
@@ -232,7 +277,10 @@ def run_backtest(
                     stop_price = None
                     target_price = None
 
-                if desired_direction != 0:
+                # Exits above always run. This gate applies only to the fresh
+                # entry that would otherwise follow an exit or flat signal.
+                # Blocked signals are intentionally not queued for later bars.
+                if desired_direction != 0 and not entry_blocked_by_circuit_breaker:
                     new_size = fixed_fractional_size(
                         equity=cash,
                         risk_per_trade=risk_per_trade,
@@ -293,6 +341,31 @@ def run_backtest(
         marked_equity = cash + (position_direction * position_size * close_price)
         equity_values.append(marked_equity)
         position_values.append(position_direction * position_size)
+        circuit_breaker_halted_values.append(entry_blocked_by_circuit_breaker)
+
+        if circuit_breaker_enabled:
+            peak_equity = max(peak_equity, marked_equity)
+            if circuit_breaker_is_halted:
+                recovery_equity = peak_equity * (1 - max_drawdown_recovery)
+                if marked_equity >= recovery_equity:
+                    circuit_breaker_is_halted = False
+                    if active_circuit_breaker_event is None:
+                        raise RuntimeError("halted circuit breaker has no active event")
+                    active_circuit_breaker_event["resumed_at_date"] = date
+                    active_circuit_breaker_event["resumed_at_equity"] = marked_equity
+                    active_circuit_breaker_event = None
+            else:
+                halt_equity = peak_equity * (1 - max_drawdown_halt)
+                if marked_equity < halt_equity:
+                    circuit_breaker_is_halted = True
+                    active_circuit_breaker_event = {
+                        "halted_at_date": date,
+                        "halted_at_equity": marked_equity,
+                        "peak_equity_at_halt": peak_equity,
+                        "resumed_at_date": None,
+                        "resumed_at_equity": None,
+                    }
+                    circuit_breaker_events.append(active_circuit_breaker_event)
 
     return BacktestResult(
         equity_curve=pd.Series(equity_values, index=data.index, name="equity"),
@@ -300,4 +373,11 @@ def run_backtest(
         position_history=pd.Series(
             position_values, index=data.index, name="position", dtype="float64"
         ),
+        circuit_breaker_halted=pd.Series(
+            circuit_breaker_halted_values,
+            index=data.index,
+            name="circuit_breaker_halted",
+            dtype="bool",
+        ),
+        circuit_breaker_events=circuit_breaker_events,
     )
