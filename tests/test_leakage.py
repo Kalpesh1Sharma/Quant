@@ -43,13 +43,23 @@ def test_signal_at_t_does_not_use_row_t_plus_1_or_later() -> None:
     data = _market_data()
     strategy = _ScheduledStrategy(long_from=2, flat_from=7)
     baseline = run_backtest(
-        data, strategy, cost_model=CostModel(0.0), atr_period=2
+        data,
+        strategy,
+        cost_model=CostModel(0.0),
+        atr_period=2,
+        stop_loss_atr_multiple=None,
+        take_profit_atr_multiple=None,
     )
 
     changed_future = data.copy()
     changed_future.loc[changed_future.index[15] :, ["open", "high", "low", "close"]] *= 10
     changed = run_backtest(
-        changed_future, strategy, cost_model=CostModel(0.0), atr_period=2
+        changed_future,
+        strategy,
+        cost_model=CostModel(0.0),
+        atr_period=2,
+        stop_loss_atr_multiple=None,
+        take_profit_atr_multiple=None,
     )
 
     pd.testing.assert_series_equal(

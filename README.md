@@ -152,6 +152,31 @@ harder and more valuable engineering problem.
   characterize this specific strategy design and cost model, not momentum
   or mean-reversion trading in general.
 
+  ## Phase 3: Stop-loss and take-profit exits
+
+Real ATR-based stop-loss and take-profit exits were added to the backtest
+engine, checked every bar independent of the strategy's own signal (see
+`src/backtest/engine.py`). Evaluated against the full Phase 1 walk-forward
+window set, results were mixed and asset/strategy-dependent — consistent
+with every other change tested in this project:
+
+- **SPY mean reversion** improved with wider stops (3.0 ATR stop / 4.0 ATR
+  target): baseline profit factor rose from 0.91 (no stops) to 1.08, though
+  it still falls below 1.0 under the 25bps cost-stress scenario.
+- **AAPL mean reversion** — the project's strongest confirmed edge (profit
+  factor 1.53) — was not improved by any stop configuration tested. A 4.0
+  ATR stop never triggered across all 46 trades (identical results to no
+  stops), and every tighter stop reduced profit factor. **Default
+  recommendation: run AAPL mean reversion without stops.**
+- Momentum strategies saw improved win rates with stops/targets but no
+  consistent improvement in profit factor, consistent with Phase 1's
+  finding that momentum lacks a real edge on any tested asset.
+
+**Platform default:** `stop_loss_atr_multiple=2.0, take_profit_atr_multiple=None`,
+disableable per-strategy. This protects against unbounded losses on
+strategies without a demonstrated edge, while allowing edge cases like AAPL
+mean reversion to run stop-free where the evidence supports it.
+
 ## What's next (Phase 2+)
 
 - ML-based signal generation (XGBoost/LightGBM) as an alternative to
